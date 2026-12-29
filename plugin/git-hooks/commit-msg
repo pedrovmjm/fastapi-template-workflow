@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+message_file="${1:?caminho da mensagem de commit ausente}"
+"$(dirname "$0")/sanitize-ai-attribution.sh" --write "$message_file"
+
+header="$(git stripspace --strip-comments < "$message_file" | sed -n '1p')"
+if [[ "$header" == "Merge "* ]] && git rev-parse -q --verify MERGE_HEAD >/dev/null; then
+  exit 0
+fi
+if [[ "$header" =~ ^Revert\ \".+\"$ ]] && grep -Eq '^This reverts commit [0-9a-f]{40,64}\.$' "$message_file"; then
+  exit 0
+fi
+pattern='^(feat|fix|refactor|docs|test|style|perf|build|ci|chore)(\([a-z0-9][a-z0-9._/-]*\))?(!)?: [[:lower:][:digit:]].*'
+if [[ ! "$header" =~ $pattern || "$header" == *. || "$header" == *" " ]]; then
+  echo "commit-msg: use tipo(escopo): descrição em minúscula, sem ponto final." >&2
+  exit 1
+fi
+if [[ "$header" == *'!: '* ]] && ! grep -Eq '^BREAKING CHANGE: [^[:space:]]' "$message_file"; then
+  echo "commit-msg: mudança incompatível exige rodapé BREAKING CHANGE." >&2
+  exit 1
+fi

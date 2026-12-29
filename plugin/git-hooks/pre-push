@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Verificação do projeto: git config workflow.check "<comando>"
+set -euo pipefail
+
+check="$(git config workflow.check || true)"
+if [[ -z "$check" ]]; then
+  echo "pre-push: workflow.check não configurado; nada a verificar."
+  exit 0
+fi
+
+# Valida o commit enviado, não a árvore de trabalho.
+tmp="$(mktemp -d)"
+trap 'rm -rf -- "$tmp"' EXIT
+while read -r _ oid remote_ref _; do
+  [[ "$oid" =~ ^0+$ ]] && continue
+  commit="$(git rev-parse --verify "$oid^{commit}")"
+  [[ -d "$tmp/$commit" ]] && continue
+  echo "pre-push: validando $remote_ref em $commit"
+  mkdir "$tmp/$commit"
+  git archive --format=tar "$commit" | tar -xf - -C "$tmp/$commit"
+  (
+    unset $(git rev-parse --local-env-vars)
+    cd "$tmp/$commit"
+    bash -c "$check" </dev/null
+  )
+done

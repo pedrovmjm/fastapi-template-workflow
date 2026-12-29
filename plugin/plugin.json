@@ -1,0 +1,6 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "engineering-workflow",
+  "version": "0.1.0",
+  "description": "Fluxo de engenharia para projetos Python com FastAPI: refinar, especificar, implementar com subagentes, revisar e publicar."
+}
