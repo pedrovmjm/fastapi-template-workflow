@@ -1,0 +1,6 @@
+{
+  "name": "engineering-workflow",
+  "version": "0.1.0",
+  "description": "Fluxo de engenharia para projetos Python com FastAPI: refinar, especificar, implementar com subagentes, revisar e publicar.",
+  "author": { "name": "pedrovmjm" }
+}

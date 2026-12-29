@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Caminhos protegidos: git config --add workflow.protected <pasta>. Padrão: .github
+set -euo pipefail
+
+git diff --cached --check
+protected="$(git config --get-all workflow.protected || echo .github)"
+git diff --cached --no-renames --name-only -z | while IFS= read -r -d '' path; do
+  lower="${path,,}"
+  while IFS= read -r folder; do
+    folder="${folder,,}"
+    if [[ "$lower" == "$folder" || "$lower" == "$folder"/* ]]; then
+      echo "pre-commit: ${folder} é protegida." >&2
+      exit 1
+    fi
+  done <<<"$protected"
+  case "$lower" in
+    .env|*/.env|*.p12|*.pfx|*.key)
+      if git cat-file -e ":$path" 2>/dev/null; then
+        echo "pre-commit: arquivo potencialmente confidencial no índice." >&2
+        exit 1
+      fi ;;
+  esac
+done
+
+command -v ruff >/dev/null || exit 0
+git diff --cached --no-renames --diff-filter=ACMT --name-only -z -- '*.py' |
+  while IFS= read -r -d '' path; do
+    git show ":$path" | ruff check --no-cache --stdin-filename "$path" -
+    git show ":$path" | ruff format --no-cache --check --stdin-filename "$path" -
+  done
