@@ -7,7 +7,10 @@ gera a aplicacao em arquivos separados para facilitar manutencao futura.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import stat
+import tempfile
 import textwrap
 from dataclasses import dataclass
 from pathlib import Path
@@ -64,7 +67,9 @@ def _normalize_api_version(value: str) -> str:
         normalized = f"v{normalized}"
 
     if not re.fullmatch(r"v[0-9]+", normalized):
-        raise ValueError("A versao da API deve seguir o formato 'v1', 'v2' ou numero inteiro.")
+        raise ValueError(
+            "A versao da API deve seguir o formato 'v1', 'v2' ou numero inteiro."
+        )
 
     return normalized
 
@@ -103,8 +108,11 @@ def build_file_templates() -> list[FileTemplate]:
             [tool.pytest.ini_options]
             pythonpath = ["."]
             testpaths = ["tests"]
+            addopts = "--strict-markers"
+            markers = ["unit: unidade isolada", "integration: integração HTTP", "regression: falha anterior"]
 
             [project.optional-dependencies]
+            dev = ["pytest>=8", "ruff>=0.9", "coverage>=7.10.6"]
             object-storage-azure = [
                 "azure-storage-blob>=12.20.0",
                 "aiohttp>=3.9.0",
@@ -288,11 +296,12 @@ def build_file_templates() -> list[FileTemplate]:
             '''
             """Compoe a aplicacao FastAPI e registra recursos globais."""
 
+            import logging
             from collections.abc import AsyncIterator
             from contextlib import asynccontextmanager
-            import logging
 
             from fastapi import FastAPI
+            from fastapi.middleware.cors import CORSMiddleware
 
             from src.configs.httpx_client import close_httpx_client, get_httpx_client
             from src.configs.mongo import close_mongo_client, get_mongo_client
@@ -302,15 +311,12 @@ def build_file_templates() -> list[FileTemplate]:
             )
             from src.configs.settings import Settings, get_settings
             from src.configs.sql_database import close_sql_engine, get_sql_engine
-            from fastapi.middleware.cors import CORSMiddleware
-
             from src.middlewares.api_version import ApiVersionMiddleware
             from src.middlewares.correlation_id import CorrelationIdMiddleware
             from src.observability.logging.logging import configure_logging
             from src.observability.telemetry.setup import configure_telemetry
             from src.routes.exception_handlers import register_exception_handlers
             from src.routes.health import health
-
 
             logger = logging.getLogger("app.main")
 
@@ -336,7 +342,9 @@ def build_file_templates() -> list[FileTemplate]:
                     await get_mongo_client(settings=settings) if settings.mongo.enabled else None
                 )
                 app.state.sql_engine = (
-                    await get_sql_engine(settings=settings) if settings.sql_database.enabled else None
+                    await get_sql_engine(settings=settings)
+                    if settings.sql_database.enabled
+                    else None
                 )
                 app.state.object_storage_client = (
                     await get_object_storage_client(settings=settings)
@@ -495,6 +503,7 @@ def build_file_templates() -> list[FileTemplate]:
 
             import json
             import os
+            import re
             import sys
             from collections.abc import Iterator
             from functools import lru_cache
@@ -515,7 +524,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.configs.values_domains.sql_database import SqlDatabaseValues
             from src.configs.values_domains.telemetry import TelemetryValues
             from src.configs.values_domains.time import TimeValues
-
 
             _RESET = "\\033[0m"
             _BOLD = "\\033[1m"
@@ -748,6 +756,31 @@ def build_file_templates() -> list[FileTemplate]:
                         yield domain_name, domain_value
 
 
+            _SECRET_FIELDS = frozenset(
+                {
+                    "graph_client_secret",
+                    "azure_connection_string",
+                    "azure_account_key",
+                    "aws_access_key_id",
+                    "aws_secret_access_key",
+                    "aws_session_token",
+                    "otlp_headers",
+                    "dynatrace_api_token",
+                }
+            )
+
+
+            def _mask_value(value_name: str, value: Any) -> Any:
+                """Oculta segredos e credenciais embutidas em URLs antes de imprimir."""
+
+                if value_name in _SECRET_FIELDS:
+                    return "***" if value else value
+                if not isinstance(value, str) or "://" not in value:
+                    return value
+                address, separator, _ = re.sub("(?<=://).*@", "***@", value).partition("?")
+                return f"{address}?***" if separator else address
+
+
             def print_settings_variables(
                 settings: Settings | None = None,
                 *,
@@ -781,7 +814,8 @@ def build_file_templates() -> list[FileTemplate]:
 
                     for value_name, value in domain_value.model_dump().items():
                         env_name = f"{domain_name}__{value_name}".upper()
-                        print(f"  {_colorize(env_name, color, colors_enabled)}={value}")
+                        shown = _mask_value(value_name, value)
+                        print(f"  {_colorize(env_name, color, colors_enabled)}={shown}")
 
 
             def load_settings(env_path: Path | None = None) -> Settings:
@@ -855,7 +889,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.configs.settings import Settings, get_settings
             from src.observability.telemetry.instrumentations import instrument_httpx_client
 
-
             _httpx_client: httpx.AsyncClient | None = None
             _streaming_httpx_client: httpx.AsyncClient | None = None
             _httpx_client_lock = asyncio.Lock()
@@ -893,7 +926,9 @@ def build_file_templates() -> list[FileTemplate]:
                                 ),
                             )
                             _httpx_client = httpx.AsyncClient(timeout=timeout, limits=limits)
-                            instrument_httpx_client(client=_httpx_client, settings=effective_settings)
+                            instrument_httpx_client(
+                                client=_httpx_client, settings=effective_settings
+                            )
 
                 return _httpx_client
 
@@ -994,7 +1029,9 @@ def build_file_templates() -> list[FileTemplate]:
             def resolve_graph_token_url(settings: Settings) -> str:
                 """Resolve a URL de token client credentials para Microsoft Graph."""
 
-                return f"https://login.microsoftonline.com/{settings.auth.tenant_id}/oauth2/v2.0/token"
+                return (
+                    f"https://login.microsoftonline.com/{settings.auth.tenant_id}/oauth2/v2.0/token"
+                )
             ''',
         ),
         FileTemplate(
@@ -1008,7 +1045,6 @@ def build_file_templates() -> list[FileTemplate]:
             from typing import Any
 
             from src.configs.settings import Settings, get_settings
-
 
             _mongo_client: Any | None = None
             _mongo_client_lock = asyncio.Lock()
@@ -1100,7 +1136,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.configs.settings import Settings, get_settings
             from src.observability.telemetry.instrumentations import instrument_sqlalchemy_engine
 
-
             _sql_engine: Any | None = None
             _sql_engine_lock = asyncio.Lock()
 
@@ -1144,7 +1179,9 @@ def build_file_templates() -> list[FileTemplate]:
                                     "Instale as dependencias do pyproject para usar SQLAlchemy.",
                                 ) from exc
 
-                            engine_kwargs: dict[str, Any] = {"echo": effective_settings.sql_database.echo}
+                            engine_kwargs: dict[str, Any] = {
+                                "echo": effective_settings.sql_database.echo
+                            }
                             if _is_sqlite_memory_url(effective_settings.sql_database.url):
                                 engine_kwargs["poolclass"] = StaticPool
                                 engine_kwargs["connect_args"] = {"check_same_thread": False}
@@ -1182,7 +1219,6 @@ def build_file_templates() -> list[FileTemplate]:
             from typing import Any
 
             from src.configs.settings import Settings, get_settings
-
 
             _object_storage_client: Any | None = None
             _object_storage_client_context: Any | None = None
@@ -1579,7 +1615,7 @@ def build_file_templates() -> list[FileTemplate]:
                 )
 
                 @model_validator(mode="after")
-                def validate_credentials_with_wildcard_origin(self) -> CorsValues:
+                def validate_credentials_with_wildcard_origin(self) -> "CorsValues":
                     """Impede `*` em origens quando credenciais estao habilitadas."""
 
                     if self.allow_credentials and "*" in self.allow_origins:
@@ -1788,7 +1824,9 @@ def build_file_templates() -> list[FileTemplate]:
                         raise ValueError("AUTH__TENANT_ID e AUTH__AUDIENCE sao obrigatorios.")
 
                     if self.graph_enrichment_enabled:
-                        missing_graph_credentials = not self.graph_client_id or not self.graph_client_secret
+                        missing_graph_credentials = (
+                            not self.graph_client_id or not self.graph_client_secret
+                        )
                         if not self.tenant_id or missing_graph_credentials:
                             raise ValueError(
                                 "AUTH__TENANT_ID, AUTH__GRAPH_CLIENT_ID e "
@@ -2257,13 +2295,12 @@ def build_file_templates() -> list[FileTemplate]:
 
             from __future__ import annotations
 
-            from collections.abc import Awaitable, Callable
             import re
+            from collections.abc import Awaitable, Callable
 
             from starlette.middleware.base import BaseHTTPMiddleware
             from starlette.requests import Request
             from starlette.responses import Response
-
 
             _API_VERSION_PATTERN = re.compile(r"^v[0-9]+$")
 
@@ -2345,7 +2382,9 @@ def build_file_templates() -> list[FileTemplate]:
                 def _extract_path_version(self, path: str) -> str | None:
                     """Extrai `vN` do path apos o prefixo base ou no primeiro segmento."""
 
-                    segments = [segment.lower() for segment in path.strip("/").split("/") if segment]
+                    segments = [
+                        segment.lower() for segment in path.strip("/").split("/") if segment
+                    ]
                     if not segments:
                         return None
 
@@ -2353,11 +2392,13 @@ def build_file_templates() -> list[FileTemplate]:
                         base_segments = [
                             segment for segment in self._api_route_base_prefix.split("/") if segment
                         ]
-                        if len(segments) > len(base_segments):
-                            if segments[: len(base_segments)] == base_segments:
-                                candidate = segments[len(base_segments)]
-                                if _API_VERSION_PATTERN.fullmatch(candidate):
-                                    return candidate
+                        if (
+                            len(segments) > len(base_segments)
+                            and segments[: len(base_segments)] == base_segments
+                        ):
+                            candidate = segments[len(base_segments)]
+                            if _API_VERSION_PATTERN.fullmatch(candidate):
+                                return candidate
                         return None
 
                     first_segment = segments[0]
@@ -2723,7 +2764,9 @@ def build_file_templates() -> list[FileTemplate]:
                 links: ResponseLinks
 
 
-            def _resolve_total_pages(total_records: int | None, page_size: int | None) -> int | None:
+            def _resolve_total_pages(
+                total_records: int | None, page_size: int | None
+            ) -> int | None:
                 """Calcula total de paginas quando dados de paginacao estao disponiveis."""
 
                 if total_records is None or page_size is None:
@@ -2857,7 +2900,6 @@ def build_file_templates() -> list[FileTemplate]:
 
             from contextvars import ContextVar, Token
 
-
             _correlation_id: ContextVar[str | None] = ContextVar(
                 "correlation_id",
                 default=None,
@@ -2990,9 +3032,13 @@ def build_file_templates() -> list[FileTemplate]:
 
                 if exporter_name == "dynatrace":
                     if not settings.telemetry.dynatrace_endpoint:
-                        raise ValueError("Configure TELEMETRY__DYNATRACE_ENDPOINT para usar Dynatrace.")
+                        raise ValueError(
+                            "Configure TELEMETRY__DYNATRACE_ENDPOINT para usar Dynatrace."
+                        )
                     if not settings.telemetry.dynatrace_api_token:
-                        raise ValueError("Configure TELEMETRY__DYNATRACE_API_TOKEN para usar Dynatrace.")
+                        raise ValueError(
+                            "Configure TELEMETRY__DYNATRACE_API_TOKEN para usar Dynatrace."
+                        )
 
                     exporter = OTLPSpanExporter(
                         endpoint=_dynatrace_traces_endpoint(
@@ -3021,7 +3067,6 @@ def build_file_templates() -> list[FileTemplate]:
             from typing import Any
 
             from src.configs.settings import Settings
-
 
             logger = logging.getLogger("app.telemetry")
             _httpx_global_instrumented = False
@@ -3202,7 +3247,6 @@ def build_file_templates() -> list[FileTemplate]:
                 instrument_httpx_global,
                 instrument_mongo_global,
             )
-
 
             logger = logging.getLogger("app.telemetry")
             _telemetry_configured = False
@@ -3404,7 +3448,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.configs.settings import Settings
             from src.observability.correlation import get_current_correlation_id
 
-
             _INVALID_TRACE_ID = 0
 
 
@@ -3440,6 +3483,11 @@ def build_file_templates() -> list[FileTemplate]:
                 "api_key",
                 "access_token",
                 "refresh_token",
+                "account_key",
+                "access_key",
+                "access_key_id",
+                "connection_string",
+                "otlp_headers",
             }
             _PRIORITY_FIELD_ORDER = (
                 "event",
@@ -3448,6 +3496,15 @@ def build_file_templates() -> list[FileTemplate]:
                 "trace_id",
                 "span_id",
             )
+
+
+            def _is_sensitive(key: str) -> bool:
+                """Reconhece o nome sensível sozinho ou como sufixo, como `client_secret`."""
+
+                name = key.lower()
+                return any(
+                    name == item or name.endswith(f"_{item}") for item in _SENSITIVE_LOG_KEYS
+                )
 
 
             def _format_field_value(value: Any) -> str:
@@ -3498,7 +3555,7 @@ def build_file_templates() -> list[FileTemplate]:
                 for key, value in record.__dict__.items():
                     if key in _STANDARD_LOG_RECORD_ATTRS or key in fields:
                         continue
-                    if key.lower() in _SENSITIVE_LOG_KEYS:
+                    if _is_sensitive(key):
                         continue
                     fields[key] = value
 
@@ -3718,7 +3775,6 @@ def build_file_templates() -> list[FileTemplate]:
                 MicrosoftGraphUserProfileEntity,
             )
 
-
             logger = logging.getLogger("app.repository.microsoft_graph")
             tracer = trace.get_tracer("app.repository.microsoft_graph")
             _graph_access_token: str | None = None
@@ -3776,7 +3832,9 @@ def build_file_templates() -> list[FileTemplate]:
                     """Busca propriedades de perfil do usuario no Microsoft Graph."""
 
                     correlation_id = get_current_correlation_id()
-                    with tracer.start_as_current_span("microsoft_graph.repository.get_user_profile") as span:
+                    with tracer.start_as_current_span(
+                        "microsoft_graph.repository.get_user_profile"
+                    ) as span:
                         span.set_attribute("app.layer", "repository")
                         span.set_attribute("app.provider", "microsoft_graph")
                         span.set_attribute("app.operation", "get_user_profile")
@@ -3819,7 +3877,9 @@ def build_file_templates() -> list[FileTemplate]:
                             )
                             raise
 
-                async def get_user_manager(self, user_oid: str) -> MicrosoftGraphManagerEntity | None:
+                async def get_user_manager(
+                    self, user_oid: str
+                ) -> MicrosoftGraphManagerEntity | None:
                     """Busca superior direto do usuario no Microsoft Graph."""
 
                     response = await self._client.get(
@@ -3838,7 +3898,9 @@ def build_file_templates() -> list[FileTemplate]:
                         mail=payload.get("mail") or payload.get("userPrincipalName"),
                     )
 
-                async def list_user_groups(self, user_oid: str) -> tuple[MicrosoftGraphGroupEntity, ...]:
+                async def list_user_groups(
+                    self, user_oid: str
+                ) -> tuple[MicrosoftGraphGroupEntity, ...]:
                     """Lista grupos diretos do usuario por ID e display name."""
 
                     groups: list[MicrosoftGraphGroupEntity] = []
@@ -3900,7 +3962,6 @@ def build_file_templates() -> list[FileTemplate]:
             from dataclasses import dataclass
             from datetime import datetime
             from typing import Literal
-
 
             ObjectStorageAccessPermission = Literal["read", "write"]
 
@@ -4184,10 +4245,10 @@ def build_file_templates() -> list[FileTemplate]:
 
             from __future__ import annotations
 
-            from collections.abc import Awaitable, Callable, Mapping
-            from datetime import datetime, timedelta, timezone
-            from functools import wraps
             import logging
+            from collections.abc import Awaitable, Callable, Mapping
+            from datetime import UTC, datetime, timedelta
+            from functools import wraps
             from typing import Any, TypeVar, cast
 
             from azure.core.exceptions import (
@@ -4202,6 +4263,7 @@ def build_file_templates() -> list[FileTemplate]:
             from opentelemetry import trace
             from opentelemetry.trace import Status, StatusCode
 
+            from src.observability.correlation import get_current_correlation_id
             from src.repository.object_storage.exceptions import (
                 ObjectStorageConfigurationError,
                 ObjectStorageConflictError,
@@ -4219,8 +4281,6 @@ def build_file_templates() -> list[FileTemplate]:
                 resolve_folder_prefix,
                 resolve_object_key,
             )
-            from src.observability.correlation import get_current_correlation_id
-
 
             OperationFunc = TypeVar("OperationFunc", bound=Callable[..., Awaitable[Any]])
             logger = logging.getLogger("app.repository.object_storage.azure_blob")
@@ -4588,7 +4648,7 @@ def build_file_templates() -> list[FileTemplate]:
                         )
 
                     ttl = self._resolve_url_ttl(expires_in_seconds=expires_in_seconds)
-                    starts_at = datetime.now(timezone.utc)
+                    starts_at = datetime.now(UTC)
                     expires_at = starts_at + timedelta(seconds=ttl)
                     sas_token = generate_blob_sas(
                         account_name=account_name,
@@ -4622,15 +4682,16 @@ def build_file_templates() -> list[FileTemplate]:
 
             from __future__ import annotations
 
+            import logging
             from collections.abc import Awaitable, Callable, Mapping
             from functools import wraps
-            import logging
             from typing import Any, TypeVar, cast
 
             from botocore.exceptions import ClientError, EndpointConnectionError
             from opentelemetry import trace
             from opentelemetry.trace import Status, StatusCode
 
+            from src.observability.correlation import get_current_correlation_id
             from src.repository.object_storage.exceptions import (
                 ObjectStorageConflictError,
                 ObjectStorageNotFoundError,
@@ -4647,8 +4708,6 @@ def build_file_templates() -> list[FileTemplate]:
                 resolve_folder_prefix,
                 resolve_object_key,
             )
-            from src.observability.correlation import get_current_correlation_id
-
 
             OperationFunc = TypeVar("OperationFunc", bound=Callable[..., Awaitable[Any]])
             logger = logging.getLogger("app.repository.object_storage.aws_s3")
@@ -5133,7 +5192,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.configs.settings import Settings
             from src.services.auth.exceptions import AuthenticationFailedError
 
-
             logger = logging.getLogger("app.security.azure_ad")
             _openid_config: dict[str, Any] | None = None
             _openid_config_expires_at: float = 0.0
@@ -5292,14 +5350,18 @@ def build_file_templates() -> list[FileTemplate]:
                 return user.group_ids | user.group_names
 
 
-            def _ensure_any(*, available: frozenset[str], required: frozenset[str], reason: str) -> None:
+            def _ensure_any(
+                *, available: frozenset[str], required: frozenset[str], reason: str
+            ) -> None:
                 """Exige ao menos um valor requerido quando a colecao foi informada."""
 
                 if required and available.isdisjoint(required):
                     raise AuthorizationDeniedError(reason)
 
 
-            def _ensure_all(*, available: frozenset[str], required: frozenset[str], reason: str) -> None:
+            def _ensure_all(
+                *, available: frozenset[str], required: frozenset[str], reason: str
+            ) -> None:
                 """Exige todos os valores requeridos quando a colecao foi informada."""
 
                 if required and not required.issubset(available):
@@ -5372,13 +5434,11 @@ def build_file_templates() -> list[FileTemplate]:
             from src.security.permissions import ensure_user_permissions
             from src.services.auth.exceptions import (
                 AuthenticationFailedError,
-                AuthorizationDeniedError,
             )
             from src.services.auth.user_context_service import UserContextService
             from src.services.microsoft_graph.user_enrichment_service import (
                 MicrosoftGraphUserEnrichmentService,
             )
-
 
             bearer_scheme = HTTPBearer(auto_error=False)
 
@@ -5515,7 +5575,6 @@ def build_file_templates() -> list[FileTemplate]:
                 AuthenticationFailedError,
                 AuthorizationDeniedError,
             )
-
 
             logger = logging.getLogger("app.exception_handlers")
 
@@ -5744,7 +5803,6 @@ def build_file_templates() -> list[FileTemplate]:
 
             from src.models.health.response.health_response import HealthResponse
 
-
             router = APIRouter(tags=["health"])
             logger = logging.getLogger("app.routes.health")
             tracer = trace.get_tracer("app.routes.health")
@@ -5901,7 +5959,9 @@ def build_file_templates() -> list[FileTemplate]:
                     oid = claims.get("oid")
                     tenant_id = claims.get("tid")
                     if not isinstance(oid, str) or not isinstance(tenant_id, str):
-                        raise AuthenticationFailedError("Token sem claims obrigatorias `oid` e `tid`.")
+                        raise AuthenticationFailedError(
+                            "Token sem claims obrigatorias `oid` e `tid`."
+                        )
 
                     if settings.auth.tenant_id and tenant_id != settings.auth.tenant_id:
                         raise AuthenticationFailedError("Token emitido por tenant inesperado.")
@@ -5916,7 +5976,9 @@ def build_file_templates() -> list[FileTemplate]:
                         group_ids=token_groups,
                         group_names=frozenset(),
                         groups_overage=_has_group_overage(claims=claims),
-                        display_name=claims.get("name") if isinstance(claims.get("name"), str) else None,
+                        display_name=claims.get("name")
+                        if isinstance(claims.get("name"), str)
+                        else None,
                         mail=(
                             claims.get("preferred_username")
                             if isinstance(claims.get("preferred_username"), str)
@@ -5945,7 +6007,6 @@ def build_file_templates() -> list[FileTemplate]:
             from src.models.auth.user import UserContext, UserManager
             from src.repository.microsoft_graph.client import MicrosoftGraphRepository
 
-
             logger = logging.getLogger("app.services.microsoft_graph.user_enrichment")
             tracer = trace.get_tracer("app.services.microsoft_graph.user_enrichment")
 
@@ -5953,7 +6014,9 @@ def build_file_templates() -> list[FileTemplate]:
             class MicrosoftGraphUserEnrichmentService:
                 """Orquestra enriquecimento opcional do usuario autenticado."""
 
-                def __init__(self, repository: MicrosoftGraphRepository, settings: Settings) -> None:
+                def __init__(
+                    self, repository: MicrosoftGraphRepository, settings: Settings
+                ) -> None:
                     self._repository = repository
                     self._settings = settings
 
@@ -5974,7 +6037,9 @@ def build_file_templates() -> list[FileTemplate]:
                     if not self._settings.auth.graph_enrichment_enabled:
                         return user
 
-                    with tracer.start_as_current_span("microsoft_graph.service.enrich_user") as span:
+                    with tracer.start_as_current_span(
+                        "microsoft_graph.service.enrich_user"
+                    ) as span:
                         span.set_attribute("app.layer", "service")
                         span.set_attribute("app.operation", "enrich_user")
                         span.set_attribute("app.tenant_id", user.tenant_id)
@@ -5986,7 +6051,9 @@ def build_file_templates() -> list[FileTemplate]:
                             profile = await self._repository.get_user_profile(user_oid=user.oid)
                             manager = None
                             if self._settings.auth.graph_include_manager:
-                                manager_entity = await self._repository.get_user_manager(user_oid=user.oid)
+                                manager_entity = await self._repository.get_user_manager(
+                                    user_oid=user.oid
+                                )
                                 if manager_entity is not None:
                                     manager = UserManager(
                                         id=manager_entity.id,
@@ -5997,13 +6064,17 @@ def build_file_templates() -> list[FileTemplate]:
                             group_ids = set(user.group_ids)
                             group_names = set(user.group_names)
                             if self._settings.auth.graph_include_groups:
-                                for group in await self._repository.list_user_groups(user_oid=user.oid):
+                                for group in await self._repository.list_user_groups(
+                                    user_oid=user.oid
+                                ):
                                     group_ids.add(group.id)
                                     group_names.add(group.display_name)
 
                             photo_available = user.photo_available
                             if self._settings.auth.graph_include_photo:
-                                photo_available = await self._repository.has_user_photo(user_oid=user.oid)
+                                photo_available = await self._repository.has_user_photo(
+                                    user_oid=user.oid
+                                )
 
                             span.set_attribute("app.result", "enriched")
                             return user.model_copy(
@@ -6025,7 +6096,8 @@ def build_file_templates() -> list[FileTemplate]:
                                     "enrichment_error_type": None,
                                 }
                             )
-                        except Exception as error:
+                        # O enriquecimento opcional deve preservar a identidade já validada.
+                        except Exception as error:  # noqa: BLE001
                             span.record_exception(error)
                             span.set_status(Status(StatusCode.ERROR, type(error).__name__))
                             span.set_attribute("app.result", "fallback")
@@ -6052,34 +6124,638 @@ def build_file_templates() -> list[FileTemplate]:
             ''',
         ),
         FileTemplate(
+            "tests/integration/test_health.py",
+            '''
+            """Contratos locais, sem credenciais ou serviços remotos."""
+
+            import pytest
+            from fastapi.testclient import TestClient
+
+
+            @pytest.mark.integration
+            @pytest.mark.regression
+            def test_health(monkeypatch):
+                """Exercita startup, rota pública e shutdown."""
+                for prefix in ("TELEMETRY", "MONGO", "SQL_DATABASE", "OBJECT_STORAGE", "AUTH"):
+                    monkeypatch.setenv(f"{prefix}__ENABLED", "false")
+                from src.main import app
+
+                with TestClient(app) as client:
+                    response = client.get("/api-internal/$api_version/health")
+                    assert response.status_code == 200
+                    assert response.json() == {"status": "ok"}
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_response_context.py",
+            '''
+            """Contexto de resposta sem servidor ou banco de dados."""
+
+            import asyncio
+
+            import pytest
+            from fastapi import Request
+            from pydantic import TypeAdapter
+
+
+            @pytest.mark.unit
+            def test_response_context():
+                """Valida o tipo, a paginação e a serialização do contexto."""
+                from src.models.utils.response_context import (
+                    ResponseContext,
+                    build_response_context,
+                )
+
+                request = Request(
+                    {
+                        "type": "http",
+                        "path": "/items",
+                        "headers": [(b"host", b"testserver")],
+                        "query_string": b"",
+                    }
+                )
+                context = asyncio.run(
+                    build_response_context(request=request, total_records=5, page=1, page_size=2)
+                )
+                assert isinstance(context, ResponseContext)
+                assert context.meta.total_pages == 3
+                assert "page=2" in str(context.links.next)
+                adapter = TypeAdapter(ResponseContext)
+                assert adapter.validate_json(adapter.dump_json(context)) == context
+            ''',
+        ),
+        FileTemplate(
+            "scripts/load_health.py",
+            '''
+            """Ensaio curto contra o health local. Não segue redirecionamentos."""
+
+            import json
+            import math
+            import time
+            from concurrent.futures import ThreadPoolExecutor
+            from http.client import HTTPConnection, HTTPException
+
+
+            def probe(_):
+                """Mede uma requisição local e valida o contrato HTTP."""
+                client = HTTPConnection("127.0.0.1", 8000, timeout=2)
+                start = time.perf_counter()
+                try:
+                    client.request("GET", "/api-internal/$api_version/health")
+                    response = client.getresponse()
+                    body = json.loads(response.read(4097))
+                    ok = response.status == 200 and body == {"status": "ok"}
+                except (HTTPException, OSError, ValueError):
+                    ok = False
+                finally:
+                    client.close()
+                return ok, (time.perf_counter() - start) * 1000
+
+
+            def main():
+                """Envia 20 requisições com até duas simultâneas."""
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    results = list(pool.map(probe, range(20)))
+                failures = sum(not ok for ok, _ in results)
+                times = sorted(ms for _, ms in results)
+                p95 = times[math.ceil(0.95 * len(times)) - 1]
+                print(f"total={len(times)} falhas={failures} p95_ms={p95:.2f}")
+                return int(failures > 0)
+
+
+            if __name__ == "__main__":
+                raise SystemExit(main())
+            ''',
+        ),
+        FileTemplate(
+            "tests/conftest.py",
+            '''
+            """Ambiente hermético: nenhum teste depende de .env, rede ou serviço externo."""
+
+            import os
+
+            import pytest
+
+            for name in ("TELEMETRY", "MONGO", "SQL_DATABASE", "OBJECT_STORAGE", "AUTH"):
+                os.environ[f"{name}__ENABLED"] = "false"
+
+
+            @pytest.fixture(autouse=True)
+            def fresh_settings():
+                """Impede que as settings em cache de um teste vazem para o próximo."""
+                from src.configs.settings import get_settings
+
+                get_settings.cache_clear()
+                yield
+                get_settings.cache_clear()
+            ''',
+        ),
+        FileTemplate(
+            "tests/integration/test_http_contract.py",
+            '''
+            """Envelope de erros, autorização e cabeçalhos observados por um cliente HTTP."""
+
+            from typing import Annotated
+
+            import pytest
+            from fastapi import Depends, HTTPException
+            from fastapi.testclient import TestClient
+
+            from src.main import create_app
+            from src.models.auth.user import UserContext
+            from src.security.dependencies import get_current_user, require_any_role
+
+            pytestmark = pytest.mark.integration
+
+            AdminUser = Annotated[UserContext, Depends(require_any_role("admin"))]
+
+
+            @pytest.fixture
+            def app():
+                """Aplicação real com rotas descartáveis que provocam cada falha."""
+                application = create_app()
+
+                @application.get("/probe/admin")
+                async def admin(user: AdminUser) -> dict:
+                    return {"user": user.user_id}
+
+                @application.get("/probe/number/{value}")
+                async def number(value: int) -> int:
+                    return value
+
+                @application.get("/probe/missing")
+                async def missing() -> None:
+                    raise HTTPException(404, "Pedido ausente.")
+
+                @application.get("/probe/crash")
+                async def crash() -> None:
+                    raise RuntimeError("detalhe-interno")
+
+                return application
+
+
+            def client(app, roles=None):
+                if roles is not None:
+                    user = UserContext(user_id="t:o", oid="o", tenant_id="t", roles=roles)
+                    app.dependency_overrides[get_current_user] = lambda: user
+                return TestClient(app, raise_server_exceptions=False)
+
+
+            @pytest.mark.parametrize(
+                ("path", "roles", "status", "title"),
+                [
+                    ("/probe/admin", None, 401, "UNAUTHORIZED"),
+                    ("/probe/admin", frozenset(), 403, "FORBIDDEN"),
+                    ("/probe/number/x", None, 422, "VALIDATION_ERROR"),
+                    ("/probe/missing", None, 404, "RESOURCE_NOT_FOUND"),
+                    ("/probe/crash", None, 500, "INTERNAL_ERROR"),
+                ],
+            )
+            def test_error_envelope(app, path, roles, status, title):
+                response = client(app, roles).get(path)
+                assert response.status_code == status
+                [error] = response.json()["errors"]
+                assert (error["code"], error["title"]) == (status, title)
+                assert "detalhe-interno" not in response.text
+
+
+            def test_authorized_user(app):
+                response = client(app, frozenset({"admin"})).get("/probe/admin")
+                assert response.json() == {"user": "t:o"}
+
+
+            def test_correlation_and_version_headers(app):
+                http = client(app)
+                sent = http.get("/api-internal/$api_version/health", headers={"X-Correlation-Id": "abc"})
+                assert sent.headers["X-Correlation-Id"] == "abc"
+                assert sent.headers["X-API-Version"] == "$api_version"
+                first, second = (http.get("/probe/missing") for _ in range(2))
+                assert first.headers["X-Correlation-Id"] != second.headers["X-Correlation-Id"]
+
+
+            @pytest.mark.parametrize(
+                ("origin", "allowed"),
+                [("https://app.test", True), ("https://atacante.test", False)],
+            )
+            def test_cors_preflight(monkeypatch, origin, allowed):
+                monkeypatch.setenv("CORS__ENABLED", "true")
+                monkeypatch.setenv("CORS__ALLOW_ORIGINS", "https://app.test")
+                from src.configs.settings import get_settings
+
+                get_settings.cache_clear()
+                response = TestClient(create_app()).options(
+                    "/api-internal/$api_version/health",
+                    headers={"Origin": origin, "Access-Control-Request-Method": "GET"},
+                )
+                assert (response.headers.get("access-control-allow-origin") == origin) is allowed
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_access_token.py",
+            '''
+            """Validação do access token com chaves geradas no próprio teste."""
+
+            import asyncio
+            import json
+            import time
+
+            import httpx
+            import jwt
+            import pytest
+            from cryptography.hazmat.primitives.asymmetric import rsa
+
+            from src.configs.settings import Settings
+            from src.security import azure_ad
+            from src.services.auth.exceptions import AuthenticationFailedError
+            from src.services.auth.user_context_service import UserContextService
+
+            pytestmark = pytest.mark.unit
+
+            ISSUER = "https://login.microsoftonline.com/tenant-1/v2.0"
+            KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+            SETTINGS = Settings(
+                auth={"enabled": True, "tenant_id": "tenant-1", "audience": "api://piloto"}
+            )
+
+
+            @pytest.fixture(autouse=True)
+            def empty_key_cache(monkeypatch):
+                monkeypatch.setattr(azure_ad, "_openid_config", None)
+                monkeypatch.setattr(azure_ad, "_jwks", None)
+
+
+            def provider(request):
+                if request.url.path.endswith("openid-configuration"):
+                    return httpx.Response(200, json={"jwks_uri": "https://keys.test/jwks"})
+                jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(KEY.public_key()))
+                return httpx.Response(200, json={"keys": [{**jwk, "kid": "k1"}]})
+
+
+            def token(key=KEY, kid="k1", algorithm="RS256", **changes):
+                now = int(time.time())
+                claims = {
+                    "iss": ISSUER,
+                    "aud": "api://piloto",
+                    "exp": now + 300,
+                    "nbf": now - 10,
+                    "oid": "user-1",
+                    "tid": "tenant-1",
+                    **changes,
+                }
+                return jwt.encode(claims, key, algorithm=algorithm, headers={"kid": kid})
+
+
+            def validate(value, settings=SETTINGS):
+                async def run():
+                    transport = httpx.MockTransport(provider)
+                    async with httpx.AsyncClient(transport=transport) as client:
+                        return await azure_ad.decode_and_validate_access_token(
+                            token=value, client=client, settings=settings
+                        )
+
+                return asyncio.run(run())
+
+
+            def test_valid_token():
+                assert validate(token())["oid"] == "user-1"
+
+
+            @pytest.mark.parametrize(
+                "changes",
+                [
+                    {"aud": "api://outra"},
+                    {"iss": "https://atacante.test"},
+                    {"exp": 1},
+                    {"kid": "desconhecido"},
+                    {"key": rsa.generate_private_key(public_exponent=65537, key_size=2048)},
+                    {"key": "segredo-compartilhado-com-32-bytes!", "algorithm": "HS256"},
+                ],
+                ids=["audience", "issuer", "expirado", "kid", "assinatura", "algoritmo"],
+            )
+            def test_rejected_token(changes):
+                with pytest.raises(AuthenticationFailedError):
+                    validate(token(**changes))
+
+
+            def test_malformed_token():
+                with pytest.raises(AuthenticationFailedError):
+                    validate("nao-e-um-jwt")
+
+
+            def test_disabled_authentication_rejects_everything():
+                with pytest.raises(AuthenticationFailedError):
+                    validate(token(), settings=Settings())
+
+
+            def test_user_from_claims():
+                user = UserContextService().build_from_claims(
+                    claims={
+                        "oid": "user-1",
+                        "tid": "tenant-1",
+                        "scp": "a b",
+                        "roles": ["admin"],
+                        "hasgroups": True,
+                    },
+                    settings=SETTINGS,
+                    correlation_id="c-1",
+                )
+                assert user.user_id == "tenant-1:user-1"
+                assert user.scopes == {"a", "b"}
+                assert user.roles == {"admin"}
+                assert user.groups_overage is True
+
+
+            @pytest.mark.parametrize(
+                "claims", [{"oid": "user-1"}, {"oid": "user-1", "tid": "outro-tenant"}]
+            )
+            def test_user_without_expected_tenant(claims):
+                with pytest.raises(AuthenticationFailedError):
+                    UserContextService().build_from_claims(
+                        claims=claims, settings=SETTINGS, correlation_id=None
+                    )
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_log_redaction.py",
+            '''
+            """Campos sensíveis enviados em extra não chegam à saída de log."""
+
+            import logging
+
+            import pytest
+
+            from src.observability.logging.logging import JsonLogFormatter, ReadableLogFormatter
+
+            pytestmark = pytest.mark.unit
+
+
+            @pytest.mark.parametrize("formatter", [JsonLogFormatter(), ReadableLogFormatter()])
+            def test_sensitive_extra_fields_are_dropped(formatter):
+                record = logging.makeLogRecord(
+                    {
+                        "msg": "Pedido criado.",
+                        "event": "order.created",
+                        "order_id": "o-1",
+                        "Authorization": "vazou-1",
+                        "password": "vazou-2",
+                        "access_token": "vazou-3",
+                        "client_secret": "vazou-4",
+                        "graph_client_secret": "vazou-5",
+                        "azure_account_key": "vazou-6",
+                        "aws_access_key_id": "vazou-7",
+                        "token_count": 42,
+                    }
+                )
+                line = formatter.format(record)
+                assert "o-1" in line and "order.created" in line
+                assert "vazou" not in line
+                assert "42" in line
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_object_storage_paths.py",
+            '''
+            """Prefixos de object storage."""
+
+            import pytest
+
+            from src.repository.object_storage.paths import (
+                remove_base_prefix,
+                resolve_folder_prefix,
+                resolve_object_key,
+            )
+
+            pytestmark = pytest.mark.unit
+
+
+            def test_prefixes():
+                assert resolve_object_key("/a.txt", "/base/") == "base/a.txt"
+                assert resolve_object_key("a.txt") == "a.txt"
+                assert resolve_folder_prefix("docs", "base") == "base/docs/"
+                assert resolve_folder_prefix("", None) == ""
+                assert remove_base_prefix("base/a.txt", "base") == "a.txt"
+                assert remove_base_prefix("outra/a.txt", "base") == "outra/a.txt"
+
+
+            @pytest.mark.parametrize("key", ["", "/", "///"])
+            def test_empty_key(key):
+                with pytest.raises(ValueError):
+                    resolve_object_key(key, "base")
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_permissions.py",
+            '''
+            """Regras de autorização por scope, role e grupo."""
+
+            import pytest
+
+            from src.models.auth.user import UserContext
+            from src.security.permissions import ensure_user_permissions
+            from src.services.auth.exceptions import AuthorizationDeniedError
+
+            pytestmark = pytest.mark.unit
+
+            USER = UserContext(
+                user_id="t:o",
+                oid="o",
+                tenant_id="t",
+                scopes=frozenset({"orders.read"}),
+                roles=frozenset({"reader"}),
+                group_ids=frozenset({"g-1"}),
+                group_names=frozenset({"Financeiro"}),
+            )
+
+
+            @pytest.mark.parametrize(
+                "requirement",
+                [
+                    {},
+                    {"any_scopes": ["orders.read", "orders.write"]},
+                    {"all_roles": ["reader"]},
+                    {"any_groups": ["Financeiro"]},
+                    {"all_groups": ["g-1", "Financeiro"]},
+                ],
+            )
+            def test_allows(requirement):
+                ensure_user_permissions(USER, **requirement)
+
+
+            @pytest.mark.parametrize(
+                "requirement",
+                [
+                    {"any_scopes": ["orders.write"]},
+                    {"all_scopes": ["orders.read", "orders.write"]},
+                    {"any_roles": ["admin"]},
+                    {"required_roles": ["reader", "admin"]},
+                    {"any_groups": ["g-2"]},
+                    {"required_groups": ["g-2"]},
+                ],
+            )
+            def test_denies(requirement):
+                with pytest.raises(AuthorizationDeniedError):
+                    ensure_user_permissions(USER, **requirement)
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_settings.py",
+            '''
+            """Configurações inseguras ou incompletas falham no carregamento."""
+
+            import pytest
+            from pydantic import ValidationError
+
+            from src.configs.settings import load_settings
+
+            pytestmark = pytest.mark.unit
+
+
+            @pytest.mark.parametrize(
+                "environment",
+                [
+                    {"CORS__ALLOW_ORIGINS": "*"},
+                    {"AUTH__ENABLED": "true"},
+                    {"AUTH__GRAPH_ENRICHMENT_ENABLED": "true"},
+                ],
+                ids=["cors-curinga-com-credenciais", "auth-sem-tenant", "graph-sem-credenciais"],
+            )
+            def test_invalid_configuration(monkeypatch, tmp_path, environment):
+                for name, value in environment.items():
+                    monkeypatch.setenv(name, value)
+                with pytest.raises(ValidationError):
+                    load_settings(env_path=tmp_path / "ausente.env")
+
+
+            def test_environment_overrides_env_file(monkeypatch, tmp_path):
+                env_file = tmp_path / ".env"
+                env_file.write_text("APP__NAME=arquivo", encoding="utf-8")
+                monkeypatch.delenv("APP__NAME", raising=False)
+                assert load_settings(env_path=env_file).app.name == "arquivo"
+                monkeypatch.setenv("APP__NAME", "ambiente")
+                monkeypatch.setenv("CORS__ALLOW_ORIGINS", "https://a.test, https://b.test")
+                settings = load_settings(env_path=env_file)
+                assert settings.app.name == "ambiente"
+                assert settings.cors.allow_origins == ["https://a.test", "https://b.test"]
+            ''',
+        ),
+        FileTemplate(
+            "tests/unit/test_settings_output.py",
+            '''
+            """A impressão das settings no terminal não expõe credenciais."""
+
+            import pytest
+
+            from src.configs.settings import Settings, print_settings_variables
+
+            pytestmark = [pytest.mark.unit, pytest.mark.regression]
+
+
+            def test_secrets_are_masked(capsys):
+                settings = Settings(
+                    auth={"graph_client_secret": "vazou-1"},
+                    mongo={"url": "mongodb://user:vazou-2@db.test:27017/app"},
+                    sql_database={"url": "postgresql://user:vazou@3@db.test/app?password=vazou-4"},
+                    object_storage={"azure_account_key": "vazou-5"},
+                    telemetry={"otlp_headers": "Authorization=vazou-6"},
+                )
+                print_settings_variables(settings=settings, use_colors=False)
+                output = capsys.readouterr().out
+                assert "vazou" not in output
+                assert "AUTH__GRAPH_CLIENT_SECRET=***" in output
+                assert "mongodb://***@db.test:27017/app" in output
+            ''',
+        ),
+        FileTemplate(
             "tests/__init__.py",
             '"""Suite de testes da aplicacao."""\n',
         ),
     ]
 
 
-def write_files(config: BootstrapConfig, templates: list[FileTemplate]) -> list[Path]:
-    """Cria arquivos do projeto no destino configurado."""
-
-    written_files: list[Path] = []
-    for file_template in templates:
-        destination = config.target_path / file_template.relative_path
-        content = file_template.render(config=config)
-
-        if destination.exists() and not config.force:
-            print(f"skip   {destination.relative_to(config.target_path)}")
+def checked_path(path: Path, *, directory: bool = False) -> Path:
+    """Valida cada componente antes de criar diretórios ou seguir redirecionamentos."""
+    path = path.absolute()
+    current = Path(path.anchor)
+    for name in path.parts[1:]:
+        if name == "..":
+            # Os ancestrais anteriores já foram verificados sem seguir links.
+            current = current.parent
             continue
-
-        print(f"{'would' if config.dry_run else 'write'}  {destination.relative_to(config.target_path)}")
-        written_files.append(destination)
-
-        if config.dry_run:
+        key = name.rstrip(" .").casefold()
+        if (
+            not key
+            or key in {".github", ".git", ".githooks"}
+            or ":" in name
+            or re.fullmatch(r"[^.]*~\d+(?:\..*)?", name)
+        ):
+            raise ValueError(f"recusa: caminho protegido ou ambíguo: {path}")
+        if current.is_dir() and any(
+            child.name != name and child.name.rstrip(" .").casefold() == key
+            for child in current.iterdir()
+        ):
+            raise ValueError(f"recusa: colisão de nomes: {name}")
+        current /= name
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
             continue
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_file_attributes", 0)
+            & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError(f"recusa: redirecionamento: {current}")
+        if current != path or directory:
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"conflito: diretório esperado: {current}")
+        elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError(f"recusa: arquivo especial ou compartilhado: {current}")
+    return current
 
+
+def write_files(
+    config: BootstrapConfig,
+    templates: list[FileTemplate],
+) -> list[Path]:
+    """Planeja o lote completo e publica cada arquivo sem expor conteúdo parcial."""
+    root = checked_path(config.target_path, directory=True)
+    pending = {}
+    seen = set()
+    for template in templates:
+        name = template.relative_path
+        relative = Path(name)
+        if (
+            relative.anchor
+            or ".." in relative.parts
+            or relative.as_posix().casefold() in seen
+        ):
+            raise ValueError(f"recusa: destino duplicado ou inválido: {name}")
+        seen.add(relative.as_posix().casefold())
+        destination = checked_path(root / relative)
+        exists = destination.exists()
+        if exists and not config.force:
+            print(f"skip   {name}")
+            continue
+        action = "replace" if exists else "write"
+        print(f"{'would ' if config.dry_run else ''}{action}  {name}")
+        pending[destination] = (template.render(config), exists)
+
+    if config.dry_run:
+        return list(pending)
+    for destination, (content, replace) in pending.items():
+        checked_path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        destination.write_text(content, encoding="utf-8")
-
-    return written_files
+        with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as file:
+            temporary = Path(file.name)
+        try:
+            temporary.write_text(content, encoding="utf-8")
+            if replace:
+                os.replace(temporary, destination)
+            else:
+                os.link(temporary, destination)
+        finally:
+            temporary.unlink(missing_ok=True)
+    return list(pending)
 
 
 def parse_args() -> argparse.Namespace:
@@ -6125,7 +6801,7 @@ def main() -> None:
     """Executa o bootstrap a partir dos argumentos de linha de comando."""
 
     args = parse_args()
-    target_path = Path(args.target).resolve()
+    target_path = checked_path(Path(args.target), directory=True)
     project_name = _normalize_name(args.name or target_path.name)
     project_domain = _normalize_name(args.domain or project_name)
     api_version = _normalize_api_version(args.api_version)
@@ -6138,12 +6814,14 @@ def main() -> None:
         force=args.force,
         dry_run=args.dry_run,
     )
-    templates = build_file_templates()
-    written_files = write_files(config=config, templates=templates)
+    written_files = write_files(config, build_file_templates())
 
     action = "simulados" if config.dry_run else "criados"
     print(f"\n{len(written_files)} arquivos {action} em {config.target_path}")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"recusa: {error}") from error
