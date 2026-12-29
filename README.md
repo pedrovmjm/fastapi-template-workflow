@@ -50,15 +50,3 @@ claude --plugin-dir ./plugin
 ```
 
 Detalhes em [plugin/README.md](plugin/README.md).
-
-## Manter este repositório
-
-```bash
-python -m pip install pytest PyYAML ruff import-linter "coverage[toml]"
-python scripts/check-quality
-python scripts/verify-template
-```
-
-`check-quality` roda lint, formato, auditoria das skills e testes, exigindo cobertura acima de 90% no
-gerador. `verify-template` cria as versões v1 e v2 em pastas temporárias, instala as dependências e
-testa cada uma.
