@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Gera dois projetos independentes e instala os extras de cada um."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import venv
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def verify(version):
+    with tempfile.TemporaryDirectory(prefix="piloto fastapi ") as tmp:
+        target = Path(tmp) / "api"
+        python = Path(tmp) / (
+            "env/Scripts/python.exe" if os.name == "nt" else "env/bin/python"
+        )
+        venv.create(Path(tmp) / "env", with_pip=True)
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if "__" not in k and not k.startswith("PYTHON")
+        }
+        print(f"Gerando v{version} em {target}", flush=True)
+        subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "bootstrap.py"),
+                "--target",
+                str(target),
+                "--name",
+                "piloto",
+                "--api-version",
+                version,
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            env=env,
+        )
+        expected = f"/api-internal/v{version}/health"
+        if expected not in (target / "tests/integration/test_health.py").read_text(
+            encoding="utf-8"
+        ):
+            raise RuntimeError(f"Contrato HTTP esperado ausente: {expected}")
+        for args in (
+            ["pip", "install", "-q", ".[dev]"],
+            ["coverage", "run", "--branch", "--source=src", "-m", "pytest", "-q"],
+            ["coverage", "report", "--precision=2"],
+            ["ruff", "check", "."],
+            ["ruff", "format", "--check", "."],
+        ):
+            print(target, args, flush=True)
+            subprocess.run([python, "-m", *args], cwd=target, env=env, check=True)
+
+
+if __name__ == "__main__":
+    for api_version in ("1", "2"):
+        verify(api_version)

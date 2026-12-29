@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+git diff --cached --check
+git diff --cached --no-renames --name-only -z | while IFS= read -r -d '' path; do
+  case "${path,,}" in
+    .github|.github/*)
+      echo "pre-commit: .github é protegida." >&2
+      exit 1 ;;
+    .env|*/.env|*.p12|*.pfx|*.key)
+      if git cat-file -e ":$path" 2>/dev/null; then
+        echo "pre-commit: arquivo potencialmente confidencial no índice." >&2
+        exit 1
+      fi ;;
+  esac
+done
+
+git diff --cached --no-renames --diff-filter=ACMT --name-only -z | while IFS= read -r -d '' path; do
+  case "$path" in
+    *.py|scripts/check-quality|scripts/sync-agents|scripts/verify-template)
+      git show ":$path" | python -m ruff check --no-cache --stdin-filename "$path" -
+      git show ":$path" | python -m ruff format --no-cache --check --stdin-filename "$path" -
+      ;;
+  esac
+done
